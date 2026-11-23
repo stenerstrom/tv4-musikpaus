@@ -20,20 +20,22 @@
     // styr den med postMessage. YouTube kräver att spelaren bäddas in från en
     // riktig webbadress, därför ligger sidan här och inte i appen.
     //
-    // Kommandon från appen: unmute, mute, fade (volym, ms), pause, play, next.
-    // Parametrar: ?v=id1,id2 egna videor, ?list=PL… en YouTube-spellista, ?wait=1 vänta på play,
+    // Kommandon från appen: unmute, mute, fade (volym, ms), pause, play, next, list (name).
+    // Parametrar: ?lista=fest|lugn, ?v=id1,id2 egna videor, ?list=PL… en YouTube-spellista, ?wait=1 vänta på play,
     // ?mute=1 starta utan ljud. Skriven för TV:ns Chromium 79 (ES5).
     (function () {
       var params = new URLSearchParams(location.search);
-      // Tessans och Stefans lista (2026-11-18, ändrad 2026-11-21). Spelas i
-      // blandad ordning, se nextOrder nedan.
+      // Två listor: fest (röd knapp i appen) och lugn (grön knapp). Väljs med
+      // ?lista=lugn eller kommandot list. Spelas i blandad ordning, se nextOrder.
+      //
+      // Festlistan: Tessans och Stefans lista (2026-11-18, ändrad 2026-11-21).
       //
       // Bara ocensurerade versioner. Många officiella musikvideor är radioversioner
       // med bortklippta svordomar, så en låt med svordomar läggs in med en video
       // märkt Explicit, Dirty eller Uncensored. Finns ingen sådan musikvideo används
       // skivversionen från artistens officiella kanal (bara omslagsbild). Uppladdningar
       // från andra kanaler kan försvinna; sidan hoppar då över dem (onError).
-      var DEFAULT = [
+      var FEST = [
         'gG_dA32oH44', // Jay-Z & Kanye West – Ni**as In Paris (Explicit)
         'gT2wY0DjYGo', // Joost Klein – Europapa
         'K6BRna4_bmg', // bbno$ & Rich Brian – edamame
@@ -74,8 +76,47 @@
         'B5YNiCfWC3A', // Kendrick Lamar – Swimming Pools (Drank) (kanalen har en separat Clean)
         'GF8aaTu2kg0'  // Kendrick Lamar – Bitch, Don't Kill My Vibe (Explicit)
       ];
+      // Lugna listan (2026-11-23). Officiella videor från artisternas kanaler.
+      var LUGN = [
+        'TJAfLE39ZZ8', // Amy Winehouse – Back To Black
+        'KUmZp8pR1uc', // Amy Winehouse – Rehab
+        'ojdbDYahiCQ', // Amy Winehouse – Tears Dry On Their Own
+        'b-I2s5zRbHg', // Amy Winehouse – You Know I'm No Good
+        'nMO5Ko_77Hk', // Amy Winehouse – Love Is A Losing Game
+        'bixuI_GV5I0', // Mark Ronson ft. Amy Winehouse – Valerie
+        'u5CVsCnxyXg', // Radiohead – No Surprises
+        '1uYWYWPc9HU', // Radiohead – Karma Police
+        '7qFfFVSerQo', // Radiohead – High and Dry
+        'n5h0qHwNrHk', // Radiohead – Fake Plastic Trees
+        'LCJblaUkkfc', // Radiohead – Street Spirit (Fade Out)
+        'KQetemT1sWc', // The Beatles – Here Comes The Sun
+        'CGj85pVzRJs', // The Beatles – Let It Be
+        'A_MjCqQoLLA', // The Beatles – Hey Jude
+        'UelDrZ1aFeY', // The Beatles – Something
+        '45cYwDMibGo', // The Beatles – Come Together
+        'HtUH9z_Oey8', // The Beatles – Strawberry Fields Forever
+        'NCtzkaL2t_Y', // The Beatles – Don't Let Me Down (taket)
+        'Opxhh9Oh3rg', // The Beatles – Now And Then
+        'y8AWFf7EAc4', // Jeff Buckley – Hallelujah (live)
+        'RB-RcX5DS5A', // Coldplay – The Scientist
+        'yKNxeF4KMsY', // Coldplay – Yellow
+        'u7K72X4eo_s', // Massive Attack – Teardrop
+        '4qQyUi4zfDs', // Portishead – Glory Box
+        'tO4dxvguQDk', // Norah Jones – Don't Know Why
+        'hLQl3WQQoQ0', // Adele – Someone Like You
+        'cE6wxDqdOV0', // Lana Del Rey – Video Games
+        '-83qrKGZ3ps', // Bon Iver – Skinny Love (Later... with Jools Holland)
+        'Y3ywicffOj4', // Fleetwood Mac – Dreams
+        '6hzrDeceEKc', // Oasis – Wonderwall
+        '1lyu1KKwC74', // The Verve – Bitter Sweet Symphony
+        'cE-bnWqLqxE', // Lauryn Hill – Ex-Factor
+        '_WcWHZc8s2I'  // Sade – No Ordinary Love
+      ];
+      var LISTS = { fest: FEST, lugn: LUGN };
+      var listName = LISTS[params.get('lista')] ? params.get('lista') : 'fest';
       var ids = (params.get('v') || '').split(',').filter(function (id) { return /^[\w-]{11}$/.test(id); });
-      if (!ids.length) ids = DEFAULT;
+      var custom = ids.length > 0;
+      if (!custom) ids = LISTS[listName];
       var list = params.get('list');
       var muted = params.get('mute') === '1';
       // ?wait=1: load and cue the video without playing; the app sends 'play'
@@ -90,7 +131,8 @@
       // kommer igen, sedan blandas listan om. Spelade låtar sparas i webbläsaren,
       // så nästa reklampaus fortsätter med de som är kvar. De senast spelade
       // läggs sist när ett nytt varv börjar, så en låt inte kommer tillbaka direkt.
-      var KEY = 'musikpaus-spelade';
+      // Festlistan behåller sin gamla nyckel, så dess varv fortsätter.
+      function storageKey() { return listName === 'fest' ? 'musikpaus-spelade' : 'musikpaus-spelade-' + listName; }
       var RECENT = 6;
       function shuffle(list, random) {
         var copy = list.slice();
@@ -112,7 +154,7 @@
         // Oldest of the recent first, the very last song at the end.
         return shuffle(left.filter(fresh), random).concat(stale(left), shuffle(rest.filter(fresh), random), stale(rest));
       }
-      function readSaved() { try { return JSON.parse(localStorage.getItem(KEY)) || null; } catch (e) { return null; } }
+      function readSaved() { try { return JSON.parse(localStorage.getItem(storageKey())) || null; } catch (e) { return null; } }
       function markPlayed(id) {
         var saved = readSaved() || {};
         var others = function (x) { return ids.indexOf(x) >= 0 && x !== id; };
@@ -121,10 +163,21 @@
         if (played.length >= ids.length) played = [id];
         var recent = (saved.recent || []).filter(others);
         recent.push(id);
-        try { localStorage.setItem(KEY, JSON.stringify({ played: played, recent: recent.slice(-RECENT) })); } catch (e) {}
+        try { localStorage.setItem(storageKey(), JSON.stringify({ played: played, recent: recent.slice(-RECENT) })); } catch (e) {}
       }
       var order = nextOrder(ids, readSaved(), Math.random);
       var player = null;
+      var started = false; // has played since load or the last cued list
+
+      // Byt lista: spelar direkt om musiken redan spelar, annars köas den.
+      function switchList(name) {
+        if (!LISTS[name] || custom || list || !player || !player.cuePlaylist) return;
+        listName = name; ids = LISTS[name];
+        order = nextOrder(ids, readSaved(), Math.random);
+        if (started) player.loadPlaylist(order); else player.cuePlaylist(order);
+        try { player.setLoop(true); } catch (e) {}
+        send({ type: 'list', name: name });
+      }
 
       function send(message) {
         message.from = 'musikpaus';
@@ -168,6 +221,7 @@
                 return;
               }
               if (event.data === 1 || event.data === 3) noCaptions();
+              if (event.data === 1) started = true;
               if (event.data === 1 && video.id) markPlayed(video.id);
               send({ type: 'state', state: event.data, id: video.id, title: video.title });
             },
@@ -198,6 +252,7 @@
         else if (data.cmd === 'pause') player.pauseVideo();
         else if (data.cmd === 'play') { if (!muted) { player.unMute(); player.setVolume(data.volume || 100); } player.playVideo(); }
         else if (data.cmd === 'next') player.nextVideo();
+        else if (data.cmd === 'list') switchList(data.name);
       });
 
       function fit() {
