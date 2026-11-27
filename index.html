@@ -128,19 +128,34 @@
         'xMV6l2y67rk'  // The xx – Intro (albumljud)
       ];
       var LISTS = { fest: FEST, lugn: LUGN };
-      // Listor som läses från en YouTube-spellista varje gång sidan laddas, så
-      // låtar som läggs till där kommer med av sig själva. Sidan hämtar bara
-      // videornas id och blandar dem själv (nextOrder), så det är alltid blandat.
-      // Den inbyggda listan med samma namn är reserv om spellistan inte går att läsa.
+      // Listor som följer en YouTube-spellista: låtar som läggs till där kommer
+      // med av sig själva. En liten egen spelare läser bara av spellistans
+      // videor (readPlaylist); den riktiga spelaren får alltid en färdigblandad
+      // lista (nextOrder), så det är alltid blandat. Den senast lästa listan
+      // sparas i webbläsaren och används direkt vid nästa laddning. Den
+      // inbyggda listan med samma namn är reserv tills spellistan har lästs.
       var PLAYLISTS = { lugn: 'PLMNyjK6oaivo' }; // Stefans "Spellista reklam"
       var listName = LISTS[params.get('lista')] ? params.get('lista') : 'fest';
       var valid = function (id) { return /^[\w-]{11}$/.test(id); };
+      var known = {}, readNow = {}; // playlist id -> its videos / read since the page loaded
+      function knownIds(playlistId) {
+        if (!playlistId) return null;
+        if (!known[playlistId]) {
+          try {
+            var saved = JSON.parse(localStorage.getItem('musikpaus-spellista-' + playlistId));
+            var found = (saved && saved.ids || []).filter(valid);
+            if (found.length) known[playlistId] = found;
+          } catch (e) {}
+        }
+        return known[playlistId] || null;
+      }
+      function idsFor(name) { return knownIds(PLAYLISTS[name]) || LISTS[name]; }
       var ids = (params.get('v') || '').split(',').filter(valid);
       var custom = ids.length > 0;
-      if (!custom) ids = LISTS[listName];
-      var list = params.get('list');
-      // The YouTube playlist to read the videos from, if any.
+      var list = params.get('list'); // ?list=PL…: en egen YouTube-spellista, läses på samma sätt
+      // The YouTube playlist that the current list follows, if any.
       var remote = custom ? null : (list || PLAYLISTS[listName] || null);
+      if (!custom) ids = knownIds(remote) || LISTS[listName];
       var muted = params.get('mute') === '1';
       // ?wait=1: load and cue the video without playing; the app sends 'play'
       // when the ad break starts, so the music starts at once.
@@ -200,98 +215,78 @@
       var W = Number(params.get('w')) || Math.max(1280, window.innerWidth || 0), H = Math.round(W * 9 / 16);
       var started = false; // has played since load or the last cued list
 
-      // Read the video ids of a YouTube playlist through the player: once the
-      // playlist is cued, getPlaylist() lists them (YouTube gives at most 200).
-      // `before` is what getPlaylist() answered before the playlist was asked
-      // for, so the previous list is not mistaken for the new one. Calls
-      // done(ids), or done(null) after 8 s without an answer.
-      var fetched = {}, fetchTimer = null, fetching = false;
-      function playlistNow() {
-        var now = null;
-        try { now = player.getPlaylist(); } catch (e) {}
-        return (now || []).filter(valid);
-      }
-      function stopFetch() { clearInterval(fetchTimer); fetchTimer = null; fetching = false; }
-      function fetchPlaylist(playlistId, before, done) {
-        var tries = 0, found = null, since = 0;
-        stopFetch(); fetching = true;
-        fetchTimer = setInterval(function () {
-          tries++;
-          if (!found) {
-            var now = playlistNow();
-            if (now.length && now.join(',') !== before) { found = now; since = tries; }
+      // Read the video ids of a YouTube playlist with a small player of its own,
+      // off screen: it cues the playlist, getPlaylist() lists the videos (YouTube
+      // gives at most 200), and it is removed again. The playing player is never
+      // given the playlist itself: handing it an order right after a playlist
+      // was not reliable on the TV (2026-11-27: it played in the playlist's own
+      // order, or the first song never started). Calls done(ids), or done(null)
+      // after 12 s without an answer.
+      var reading = {};
+      function readPlaylist(playlistId, done) {
+        if (reading[playlistId]) return;
+        reading[playlistId] = true;
+        var box = document.createElement('div'), spot = document.createElement('div');
+        box.style.cssText = 'position:absolute;left:-4000px;top:0;width:320px;height:180px;overflow:hidden';
+        box.appendChild(spot); document.body.appendChild(box);
+        var reader = null, poll = null, limit = null;
+        var finish = function (found) {
+          if (!reading[playlistId]) return;
+          reading[playlistId] = false;
+          clearInterval(poll); clearTimeout(limit);
+          try { reader.destroy(); } catch (e) {}
+          if (box.parentNode) box.parentNode.removeChild(box);
+          if (found) {
+            known[playlistId] = found; readNow[playlistId] = true;
+            try { localStorage.setItem('musikpaus-spellista-' + playlistId, JSON.stringify({ ids: found, at: Date.now() })); } catch (e) {}
           }
-          // The ids are known a moment before the player has finished cueing the
-          // playlist, and an order handed over before that is thrown away when
-          // the cue completes (seen 2026-11-27: the playlist played in its own
-          // order). So wait until its first video is cued, at most 3 s more.
-          if (found && (cuedOn(found[0]) || tries - since >= 12)) { stopFetch(); fetched[playlistId] = found; done(found); }
-          else if (!found && tries >= 32) { stopFetch(); done(null); }
-        }, 250);
+          if (done) done(found);
+        };
+        limit = setTimeout(function () { finish(null); }, 12000);
+        try {
+          reader = new YT.Player(spot, {
+            width: 320, height: 180,
+            playerVars: { listType: 'playlist', list: playlistId, autoplay: 0, controls: 0, mute: 1, origin: location.origin },
+            events: {
+              onReady: function () {
+                poll = setInterval(function () {
+                  var now = [];
+                  try { now = (reader.getPlaylist() || []).filter(valid); } catch (e) {}
+                  if (now.length) finish(now);
+                }, 250);
+              }
+            }
+          });
+        } catch (e) { finish(null); }
       }
-      function cuedOn(id) {
-        try { return player.getPlayerState() === 5 && current().id === id; } catch (e) { return false; }
+      // After a playlist has been read: if its videos differ from the ones in
+      // use and the music has not started, queue a new order with them.
+      function refreshed(name, found) {
+        if (!found || started || listName !== name || found.join(',') === ids.join(',')) return;
+        var asked = !!playTimer; // 'play' has come but the music has not started yet
+        ids = found;
+        useOrder(asked);
       }
       // Shuffle the current ids and hand them to the player: play at once, or queue.
-      // The TV's player takes over a second to take an order, and what it reports
-      // meanwhile is the old list, so nothing is asked twice: `then` runs when the
-      // player reports the new list as cued or playing (see onStateChange), or
-      // after 5 s without a report.
-      var handed = null, handTimer = null;
-      function useOrder(play, then) {
+      function useOrder(play) {
         order = nextOrder(ids, readSaved(), Math.random);
         if (play) player.loadPlaylist(order); else player.cuePlaylist(order);
         try { player.setLoop(true); } catch (e) {}
-        clearTimeout(handTimer);
-        handed = then || null;
-        if (handed) handTimer = setTimeout(confirmHand, 5000);
       }
-      function confirmHand() {
-        var then = handed;
-        clearTimeout(handTimer); handed = null;
-        if (then) then();
-      }
-      // Tell the app that the player can take 'play'.
-      var announced = false, wantPlay = false, failures = 0, playTimer = null;
-      function announce() {
-        announced = true;
-        if (wait && prime && !wantPlay) { priming = true; player.mute(); player.playVideo(); }
-        send({ type: 'ready', waiting: wait, priming: priming });
-      }
-      // The order is in the player: announce it, and start if 'play' came meanwhile.
-      function settled() {
-        if (!announced) announce();
-        if (wantPlay) { wantPlay = false; player.playVideo(); ensurePlaying(10); }
-      }
-      // If the player still ends up playing the playlist in its own order (its
-      // first video, where ours starts with another), hand our order over once more.
-      var guard = null;
-      function checkGuard() {
-        var first = guard;
-        guard = null;
-        if (!first) return;
-        setTimeout(function () {
-          if (current().id === first && order[0] !== first) { player.loadPlaylist(order); try { player.setLoop(true); } catch (e) {} }
-        }, 2000);
-      }
+      var failures = 0, playTimer = null;
 
       // Byt lista: spelar direkt om musiken redan spelar, annars köas den.
       function switchList(name) {
         if (!LISTS[name] || custom || list || !player || !player.cuePlaylist) return;
-        stopFetch();
         // A start that is still being asked for carries over to the new list.
-        if (playTimer) { clearTimeout(playTimer); playTimer = null; wantPlay = true; }
-        listName = name; ids = LISTS[name]; guard = null;
+        var asked = !!playTimer;
+        clearTimeout(playTimer); playTimer = null;
+        listName = name; ids = idsFor(name);
+        useOrder(started || asked);
+        if (asked) ensurePlaying(10);
         send({ type: 'list', name: name });
-        var apply = function (found) {
-          if (found) { ids = found; guard = found[0]; }
-          useOrder(started || wantPlay, settled);
-        };
         var playlistId = PLAYLISTS[name];
-        if (!playlistId || fetched[playlistId]) { apply(playlistId ? fetched[playlistId] : null); return; }
-        var before = playlistNow().join(',');
-        player.cuePlaylist({ listType: 'playlist', list: playlistId });
-        fetchPlaylist(playlistId, before, apply);
+        if (playlistId && !readNow[playlistId]) readPlaylist(playlistId, function (found) { refreshed(name, found); });
       }
 
       function send(message) {
@@ -309,29 +304,25 @@
         return { id: data.video_id || '', title: data.title || '' };
       }
 
-      window.onYouTubeIframeAPIReady = function () {
-        var vars = { autoplay: wait || remote ? 0 : 1, controls: 0, rel: 0, playsinline: 1, iv_load_policy: 3, cc_load_policy: 0, mute: muted ? 1 : 0, origin: location.origin };
-        // A YouTube playlist is only cued here, to read its videos (see onReady).
-        if (remote) { vars.listType = 'playlist'; vars.list = remote; }
+      function createPlayer() {
+        var vars = { autoplay: wait ? 0 : 1, controls: 0, rel: 0, playsinline: 1, iv_load_policy: 3, cc_load_policy: 0, mute: muted ? 1 : 0, origin: location.origin };
         // `playlist` must not be empty: a single video loops by listing itself
         // (an empty value gave error 150 for every video on the TV).
-        else { vars.playlist = order.length > 1 ? order.slice(1).join(',') : order[0]; vars.loop = 1; }
-        var options = { width: W, height: H, playerVars: vars };
-        // No videoId key at all for a playlist: an undefined one gives "Invalid video id".
-        if (!remote) options.videoId = order[0];
-        options.events = {
+        vars.playlist = order.length > 1 ? order.slice(1).join(',') : order[0]; vars.loop = 1;
+        player = new YT.Player('player', {
+          width: W, height: H, videoId: order[0], playerVars: vars,
+          events: {
             onReady: function (event) {
               noCaptions();
-              if (!remote) { if (!wait) event.target.playVideo(); announce(); return; }
-              fetchPlaylist(remote, '', function (found) {
-                if (found) { ids = found; guard = found[0]; } // otherwise the built-in list
-                useOrder(!wait || wantPlay, settled);
-              });
+              if (!wait) event.target.playVideo();
+              else if (prime) { priming = true; event.target.mute(); event.target.playVideo(); }
+              send({ type: 'ready', waiting: wait, priming: priming });
+              // The saved copy of the playlist was used: read it again for new songs.
+              if (remote && !readNow[remote]) setTimeout(function () {
+                readPlaylist(remote, function (found) { if ((list || PLAYLISTS[listName]) === remote) refreshed(listName, found); });
+              }, 1000);
             },
             onStateChange: function (event) {
-              if (fetching) return; // the YouTube playlist is only being read
-              if (handed && (event.data === 5 || event.data === 1)) confirmHand();
-              if (event.data === 1) checkGuard();
               var video = current();
               if (priming) {
                 // Not the real start: stop at the beginning and keep buffering.
@@ -350,12 +341,22 @@
             // 101/150: ägaren tillåter inte inbäddning. Hoppa till nästa, men ge upp
             // efter åtta fel i rad: då är det inte låtarna det är fel på.
             onError: function (event) {
-              if (fetching) return;
               send({ type: 'error', code: event.data, id: current().id });
               if (++failures <= 8) player.nextVideo();
             }
-        };
-        player = new YT.Player('player', options);
+          }
+        });
+      }
+      window.onYouTubeIframeAPIReady = function () {
+        // No saved copy of the playlist yet (first time here): read it first,
+        // and use the built-in list if that fails.
+        if (remote && !knownIds(remote)) {
+          readPlaylist(remote, function (found) {
+            if (found) ids = found;
+            order = nextOrder(ids, readSaved(), Math.random);
+            createPlayer();
+          });
+        } else createPlayer();
       };
 
       // A 'play' can be lost if the player is still taking an order (seen on the
@@ -392,11 +393,10 @@
         if (data.cmd === 'fade') fade(data.volume || 0, data.ms);
         else if (data.cmd === 'unmute') { player.unMute(); player.setVolume(data.volume || 100); }
         else if (data.cmd === 'mute') player.mute();
-        else if (data.cmd === 'pause') { wantPlay = false; clearTimeout(playTimer); playTimer = null; player.pauseVideo(); }
+        else if (data.cmd === 'pause') { clearTimeout(playTimer); playTimer = null; player.pauseVideo(); }
         else if (data.cmd === 'play') {
           if (!muted) { player.unMute(); player.setVolume(data.volume || 100); }
-          // Still reading the playlist or handing the order over: start when that is done.
-          if (fetching || handed) wantPlay = true; else { player.playVideo(); ensurePlaying(10); }
+          player.playVideo(); ensurePlaying(10);
         }
         else if (data.cmd === 'next') player.nextVideo();
         else if (data.cmd === 'list') switchList(data.name);
@@ -404,7 +404,7 @@
         else if (data.cmd === 'info') {
           var quality = '', levels = [];
           try { quality = player.getPlaybackQuality(); levels = player.getAvailableQualityLevels(); } catch (e) {}
-          send({ type: 'info', name: listName, count: ids.length, fromPlaylist: !!(remote && fetched[remote]) || !!fetched[PLAYLISTS[listName]], quality: quality, levels: levels, size: W + 'x' + H, id: current().id });
+          send({ type: 'info', name: listName, count: ids.length, fromPlaylist: !!knownIds(list || PLAYLISTS[listName]), readNow: !!readNow[list || PLAYLISTS[listName]], quality: quality, levels: levels, size: W + 'x' + H, id: current().id });
         }
       });
 
