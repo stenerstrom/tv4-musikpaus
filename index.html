@@ -213,19 +213,42 @@
       }
       function stopFetch() { clearInterval(fetchTimer); fetchTimer = null; fetching = false; }
       function fetchPlaylist(playlistId, before, done) {
-        var tries = 0;
+        var tries = 0, found = null, since = 0;
         stopFetch(); fetching = true;
         fetchTimer = setInterval(function () {
-          var found = playlistNow();
-          if (found.length && found.join(',') !== before) { stopFetch(); fetched[playlistId] = found; done(found); }
-          else if (++tries >= 32) { stopFetch(); done(null); }
+          tries++;
+          if (!found) {
+            var now = playlistNow();
+            if (now.length && now.join(',') !== before) { found = now; since = tries; }
+          }
+          // The ids are known a moment before the player has finished cueing the
+          // playlist, and an order handed over before that is thrown away when
+          // the cue completes (seen 2026-11-27: the playlist played in its own
+          // order). So wait until its first video is cued, at most 3 s more.
+          if (found && (cuedOn(found[0]) || tries - since >= 12)) { stopFetch(); fetched[playlistId] = found; done(found); }
+          else if (!found && tries >= 32) { stopFetch(); done(null); }
         }, 250);
+      }
+      function cuedOn(id) {
+        try { return player.getPlayerState() === 5 && current().id === id; } catch (e) { return false; }
       }
       // Shuffle the current ids and hand them to the player: play at once, or queue.
       function useOrder(play) {
         order = nextOrder(ids, readSaved(), Math.random);
+        hand(play, 0);
+      }
+      // Hand the order over, then check that the player really has it: if the
+      // player still lists something else after 1.5 s, hand it over again (twice at most).
+      var handTimer = null;
+      function hand(play, attempt) {
         if (play) player.loadPlaylist(order); else player.cuePlaylist(order);
         try { player.setLoop(true); } catch (e) {}
+        clearTimeout(handTimer);
+        if (attempt >= 2) return;
+        handTimer = setTimeout(function () {
+          var now = playlistNow();
+          if (now.length && (now[0] !== order[0] || now[1] !== order[1])) hand(play || started, attempt + 1);
+        }, 1500);
       }
       // Tell the app that the player can take 'play'.
       var announced = false, wantPlay = false, failures = 0;
