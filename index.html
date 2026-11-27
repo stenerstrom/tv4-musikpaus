@@ -238,7 +238,7 @@
       // eftersom större spelare fick TV:n att starta om appen när TV4:s spelare
       // låg kvar under musiken; ?w=1280 ger den storleken igen.
       var W = Number(params.get('w')) || Math.max(1280, window.innerWidth || 0), H = Math.round(W * 9 / 16);
-      var started = false; // has played since load or the last cued list
+      var started = false; // the music has played since the page loaded
 
       // Read the video ids of a YouTube playlist: a copy of this page in a frame
       // of its own, off screen (?read=PL…), cues the playlist in its own player,
@@ -279,34 +279,42 @@
         document.body.appendChild(frame);
       }
       // After a playlist has been read: if its videos differ from the ones in
-      // use and the music has not started, queue a new order with them.
+      // use and the music has not started, start the player again with them.
       function refreshed(name, found) {
         if (!found || started || listName !== name || found.join(',') === ids.join(',')) return;
-        var asked = !!playTimer; // 'play' has come but the music has not started yet
         ids = found;
-        useOrder(asked);
+        restart(!!playTimer || pendingPlay); // 'play' may have come without the music having started
       }
-      // Shuffle the current ids and hand them to the player: play at once, or queue.
-      function useOrder(play) {
+      // Start the player again on a newly shuffled list: playing at once, or
+      // waiting for 'play'. A list is never handed to a player that exists: on
+      // the TV the first loadPlaylist() or cuePlaylist() after the player was
+      // made is dropped (2026-11-27: the old song started over, also for red
+      // and green in 0.8.2), while a player made on a list always plays it.
+      var failures = 0, playTimer = null, readTimer = null, playerReady = false, pendingPlay = false;
+      function restart(play) {
         order = nextOrder(ids, readSaved(), Math.random);
-        if (play) player.loadPlaylist(order); else player.cuePlaylist(order);
-        try { player.setLoop(true); } catch (e) {}
-      }
-      var failures = 0, playTimer = null, readTimer = null;
-
-      // Byt lista: spelar direkt om musiken redan spelar, annars köas den.
-      function switchList(name) {
-        if (!LISTS[name] || custom || list || !player || !player.cuePlaylist) return;
-        // A start that is still being asked for carries over to the new list.
-        var asked = !!playTimer;
         clearTimeout(playTimer); playTimer = null;
+        clearInterval(fadeTimer);
+        try { player.destroy(); } catch (e) {}
+        var old = document.getElementById('player');
+        if (old && old.parentNode) old.parentNode.removeChild(old);
+        var fresh = document.createElement('div');
+        fresh.id = 'player';
+        document.body.insertBefore(fresh, document.body.firstChild);
+        player = null; playerReady = false;
+        createPlayer(play);
+      }
+
+      // Byt lista: spelar direkt om musiken redan spelar, annars väntar den på play.
+      function switchList(name) {
+        if (!LISTS[name] || custom || list || !window.YT || !YT.Player) return;
+        var play = started || !!playTimer || pendingPlay;
         listName = name; ids = idsFor(name);
-        useOrder(started || asked);
-        if (asked) ensurePlaying(10);
         send({ type: 'list', name: name });
-        // Read the playlist for new songs, but not while the player takes the change.
+        restart(play);
+        // Read the playlist for new songs, a while after the change.
         var playlistId = PLAYLISTS[name];
-        clearTimeout(readTimer);
+        clearTimeout(readTimer); readTimer = null;
         if (playlistId && !readNow[playlistId]) readTimer = setTimeout(function () {
           readPlaylist(playlistId, function (found) { refreshed(name, found); });
         }, 5000);
@@ -327,25 +335,37 @@
         return { id: data.video_id || '', title: data.title || '' };
       }
 
-      function createPlayer() {
-        var vars = { autoplay: wait ? 0 : 1, controls: 0, rel: 0, playsinline: 1, iv_load_policy: 3, cc_load_policy: 0, mute: muted ? 1 : 0, origin: location.origin };
+      // Make the player on the current order. `playNow`: start at once, with sound
+      // unless ?mute=1 (used when the list changes while the music plays).
+      function createPlayer(playNow) {
+        var auto = playNow || !wait;
+        var vars = { autoplay: auto ? 1 : 0, controls: 0, rel: 0, playsinline: 1, iv_load_policy: 3, cc_load_policy: 0, mute: muted ? 1 : 0, origin: location.origin };
         // `playlist` must not be empty: a single video loops by listing itself
         // (an empty value gave error 150 for every video on the TV).
         vars.playlist = order.length > 1 ? order.slice(1).join(',') : order[0]; vars.loop = 1;
-        player = new YT.Player('player', {
+        var made = new YT.Player('player', {
           width: W, height: H, videoId: order[0], playerVars: vars,
           events: {
             onReady: function (event) {
+              if (player !== made) return; // replaced meanwhile
+              playerReady = true;
               noCaptions();
-              if (!wait) event.target.playVideo();
-              else if (prime) { priming = true; event.target.mute(); event.target.playVideo(); }
-              send({ type: 'ready', waiting: wait, priming: priming });
+              var go = auto || pendingPlay;
+              pendingPlay = false;
+              if (go) {
+                if (!muted && (playNow || wait)) { event.target.unMute(); event.target.setVolume(100); }
+                event.target.playVideo(); ensurePlaying(10);
+              }
+              else if (prime && !primed) { primed = true; priming = true; event.target.mute(); event.target.playVideo(); }
+              send({ type: 'ready', waiting: !go, priming: priming });
               // The saved copy of the playlist was used: read it again for new songs.
-              if (remote && !readNow[remote]) readTimer = setTimeout(function () {
-                readPlaylist(remote, function (found) { if ((list || PLAYLISTS[listName]) === remote) refreshed(listName, found); });
+              var follows = list || PLAYLISTS[listName];
+              if (follows && !readNow[follows] && !readTimer) readTimer = setTimeout(function () {
+                readPlaylist(follows, function (found) { if ((list || PLAYLISTS[listName]) === follows) refreshed(listName, found); });
               }, 1000);
             },
             onStateChange: function (event) {
+              if (player !== made) return;
               var video = current();
               if (priming) {
                 // Not the real start: stop at the beginning and keep buffering.
@@ -364,22 +384,26 @@
             // 101/150: ägaren tillåter inte inbäddning. Hoppa till nästa, men ge upp
             // efter åtta fel i rad: då är det inte låtarna det är fel på.
             onError: function (event) {
+              if (player !== made) return;
               send({ type: 'error', code: event.data, id: current().id });
               if (++failures <= 8) player.nextVideo();
             }
           }
         });
+        player = made;
       }
+      var primed = false;
       window.onYouTubeIframeAPIReady = function () {
         // No saved copy of the playlist yet (first time here): read it first,
         // and use the built-in list if that fails.
         if (remote && !knownIds(remote)) {
           readPlaylist(remote, function (found) {
-            if (found) ids = found;
+            if (player) { refreshed(listName, (list || PLAYLISTS[listName]) === remote ? found : null); return; } // a list change came first
+            if (found && (list || PLAYLISTS[listName]) === remote) ids = found;
             order = nextOrder(ids, readSaved(), Math.random);
-            createPlayer();
+            createPlayer(false);
           });
-        } else createPlayer();
+        } else createPlayer(false);
       };
 
       // A 'play' can be lost if the player is still taking an order (seen on the
@@ -412,7 +436,14 @@
 
       window.addEventListener('message', function (event) {
         var data = event.data;
-        if (!data || data.to !== 'musikpaus' || !player) return;
+        if (!data || data.to !== 'musikpaus') return;
+        if (data.cmd === 'list') { switchList(data.name); return; }
+        // No player that can take commands yet: remember a 'play' for when it can.
+        if (!player || !playerReady) {
+          if (data.cmd === 'play') pendingPlay = true;
+          else if (data.cmd === 'pause') pendingPlay = false;
+          return;
+        }
         if (data.cmd === 'fade') fade(data.volume || 0, data.ms);
         else if (data.cmd === 'unmute') { player.unMute(); player.setVolume(data.volume || 100); }
         else if (data.cmd === 'mute') player.mute();
@@ -422,7 +453,6 @@
           player.playVideo(); ensurePlaying(10);
         }
         else if (data.cmd === 'next') player.nextVideo();
-        else if (data.cmd === 'list') switchList(data.name);
         // For troubleshooting: what is loaded and in which quality it plays.
         else if (data.cmd === 'info') {
           var quality = '', levels = [];
