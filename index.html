@@ -233,41 +233,59 @@
         try { return player.getPlayerState() === 5 && current().id === id; } catch (e) { return false; }
       }
       // Shuffle the current ids and hand them to the player: play at once, or queue.
-      function useOrder(play) {
+      // The TV's player takes over a second to take an order, and what it reports
+      // meanwhile is the old list, so nothing is asked twice: `then` runs when the
+      // player reports the new list as cued or playing (see onStateChange), or
+      // after 5 s without a report.
+      var handed = null, handTimer = null;
+      function useOrder(play, then) {
         order = nextOrder(ids, readSaved(), Math.random);
-        hand(play, 0);
-      }
-      // Hand the order over, then check that the player really has it: if the
-      // player still lists something else after 1.5 s, hand it over again (twice at most).
-      var handTimer = null;
-      function hand(play, attempt) {
         if (play) player.loadPlaylist(order); else player.cuePlaylist(order);
         try { player.setLoop(true); } catch (e) {}
         clearTimeout(handTimer);
-        if (attempt >= 2) return;
-        handTimer = setTimeout(function () {
-          var now = playlistNow();
-          if (now.length && (now[0] !== order[0] || now[1] !== order[1])) hand(play || started, attempt + 1);
-        }, 1500);
+        handed = then || null;
+        if (handed) handTimer = setTimeout(confirmHand, 5000);
+      }
+      function confirmHand() {
+        var then = handed;
+        clearTimeout(handTimer); handed = null;
+        if (then) then();
       }
       // Tell the app that the player can take 'play'.
-      var announced = false, wantPlay = false, failures = 0;
+      var announced = false, wantPlay = false, failures = 0, playTimer = null;
       function announce() {
         announced = true;
         if (wait && prime && !wantPlay) { priming = true; player.mute(); player.playVideo(); }
         send({ type: 'ready', waiting: wait, priming: priming });
+      }
+      // The order is in the player: announce it, and start if 'play' came meanwhile.
+      function settled() {
+        if (!announced) announce();
+        if (wantPlay) { wantPlay = false; player.playVideo(); ensurePlaying(10); }
+      }
+      // If the player still ends up playing the playlist in its own order (its
+      // first video, where ours starts with another), hand our order over once more.
+      var guard = null;
+      function checkGuard() {
+        var first = guard;
+        guard = null;
+        if (!first) return;
+        setTimeout(function () {
+          if (current().id === first && order[0] !== first) { player.loadPlaylist(order); try { player.setLoop(true); } catch (e) {} }
+        }, 2000);
       }
 
       // Byt lista: spelar direkt om musiken redan spelar, annars köas den.
       function switchList(name) {
         if (!LISTS[name] || custom || list || !player || !player.cuePlaylist) return;
         stopFetch();
-        listName = name; ids = LISTS[name];
+        // A start that is still being asked for carries over to the new list.
+        if (playTimer) { clearTimeout(playTimer); playTimer = null; wantPlay = true; }
+        listName = name; ids = LISTS[name]; guard = null;
         send({ type: 'list', name: name });
         var apply = function (found) {
-          if (found) ids = found;
-          useOrder(started || wantPlay);
-          if (!announced) announce();
+          if (found) { ids = found; guard = found[0]; }
+          useOrder(started || wantPlay, settled);
         };
         var playlistId = PLAYLISTS[name];
         if (!playlistId || fetched[playlistId]) { apply(playlistId ? fetched[playlistId] : null); return; }
@@ -306,13 +324,14 @@
               noCaptions();
               if (!remote) { if (!wait) event.target.playVideo(); announce(); return; }
               fetchPlaylist(remote, '', function (found) {
-                if (found) ids = found; // otherwise the built-in list
-                useOrder(!wait || wantPlay);
-                announce();
+                if (found) { ids = found; guard = found[0]; } // otherwise the built-in list
+                useOrder(!wait || wantPlay, settled);
               });
             },
             onStateChange: function (event) {
               if (fetching) return; // the YouTube playlist is only being read
+              if (handed && (event.data === 5 || event.data === 1)) confirmHand();
+              if (event.data === 1) checkGuard();
               var video = current();
               if (priming) {
                 // Not the real start: stop at the beginning and keep buffering.
@@ -339,18 +358,20 @@
         player = new YT.Player('player', options);
       };
 
-      // A 'play' that comes right after an order has been handed over can be lost
-      // (seen on the TV 2026-11-27: the first song never started). So check a few
-      // times that the player has left the cued state, and ask again if not.
-      var playTimer = null;
+      // A 'play' can be lost if the player is still taking an order (seen on the
+      // TV 2026-11-27: the first song never started). So look once a second, for
+      // ten seconds, and ask again while the player is cued or unstarted.
       function ensurePlaying(tries) {
-        clearTimeout(playTimer);
+        clearTimeout(playTimer); playTimer = null;
         if (tries <= 0) return;
         playTimer = setTimeout(function () {
           var state = null;
+          playTimer = null;
           try { state = player.getPlayerState(); } catch (e) {}
-          if (state === 5 || state === -1) { player.playVideo(); ensurePlaying(tries - 1); }
-        }, 1200);
+          if (state === 1 || state === 2) return; // playing, or paused on purpose
+          if (state === 5 || state === -1) player.playVideo();
+          ensurePlaying(tries - 1);
+        }, 1000);
       }
 
       // Fade the volume to `to` (0–100) over `ms` milliseconds.
@@ -371,11 +392,11 @@
         if (data.cmd === 'fade') fade(data.volume || 0, data.ms);
         else if (data.cmd === 'unmute') { player.unMute(); player.setVolume(data.volume || 100); }
         else if (data.cmd === 'mute') player.mute();
-        else if (data.cmd === 'pause') { clearTimeout(playTimer); player.pauseVideo(); }
+        else if (data.cmd === 'pause') { wantPlay = false; clearTimeout(playTimer); playTimer = null; player.pauseVideo(); }
         else if (data.cmd === 'play') {
           if (!muted) { player.unMute(); player.setVolume(data.volume || 100); }
-          // Still reading the playlist: start as soon as the videos are known.
-          if (fetching) wantPlay = true; else { player.playVideo(); ensurePlaying(4); }
+          // Still reading the playlist or handing the order over: start when that is done.
+          if (fetching || handed) wantPlay = true; else { player.playVideo(); ensurePlaying(10); }
         }
         else if (data.cmd === 'next') player.nextVideo();
         else if (data.cmd === 'list') switchList(data.name);
