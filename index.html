@@ -194,9 +194,10 @@
       // egen kvalitetsinställning gör inget längre). Spelaren är därför lika stor
       // som fönstret. TV:ns fönster är 1920×1080 med två skärmpunkter per punkt,
       // vilket ger upp till 2160p när videon har det. Fram till 2026-11-27 var
-      // spelaren 1280×720, eftersom 1080p och 4K fick TV:n att starta om appen när
-      // TV4:s spelare låg kvar under musiken; ?w=1280 ger den storleken igen.
-      var W = Number(params.get('w')) || 1280, H = Math.round(W * 9 / 16);
+      // spelaren 1280×720 (på TV:n upp till 1440p, uppmätt hd1080 på en 1080p-video),
+      // eftersom större spelare fick TV:n att starta om appen när TV4:s spelare
+      // låg kvar under musiken; ?w=1280 ger den storleken igen.
+      var W = Number(params.get('w')) || Math.max(1280, window.innerWidth || 0), H = Math.round(W * 9 / 16);
       var started = false; // has played since load or the last cued list
 
       // Read the video ids of a YouTube playlist through the player: once the
