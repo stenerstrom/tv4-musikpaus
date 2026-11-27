@@ -339,6 +339,20 @@
         player = new YT.Player('player', options);
       };
 
+      // A 'play' that comes right after an order has been handed over can be lost
+      // (seen on the TV 2026-11-27: the first song never started). So check a few
+      // times that the player has left the cued state, and ask again if not.
+      var playTimer = null;
+      function ensurePlaying(tries) {
+        clearTimeout(playTimer);
+        if (tries <= 0) return;
+        playTimer = setTimeout(function () {
+          var state = null;
+          try { state = player.getPlayerState(); } catch (e) {}
+          if (state === 5 || state === -1) { player.playVideo(); ensurePlaying(tries - 1); }
+        }, 1200);
+      }
+
       // Fade the volume to `to` (0–100) over `ms` milliseconds.
       var fadeTimer = null;
       function fade(to, ms) {
@@ -347,7 +361,7 @@
         fadeTimer = setInterval(function () {
           step++;
           player.setVolume(Math.round(from + (to - from) * step / steps));
-          if (step >= steps) { clearInterval(fadeTimer); if (to === 0) player.pauseVideo(); }
+          if (step >= steps) { clearInterval(fadeTimer); if (to === 0) { clearTimeout(playTimer); player.pauseVideo(); } }
         }, 100);
       }
 
@@ -357,11 +371,11 @@
         if (data.cmd === 'fade') fade(data.volume || 0, data.ms);
         else if (data.cmd === 'unmute') { player.unMute(); player.setVolume(data.volume || 100); }
         else if (data.cmd === 'mute') player.mute();
-        else if (data.cmd === 'pause') player.pauseVideo();
+        else if (data.cmd === 'pause') { clearTimeout(playTimer); player.pauseVideo(); }
         else if (data.cmd === 'play') {
           if (!muted) { player.unMute(); player.setVolume(data.volume || 100); }
           // Still reading the playlist: start as soon as the videos are known.
-          if (fetching) wantPlay = true; else player.playVideo();
+          if (fetching) wantPlay = true; else { player.playVideo(); ensurePlaying(4); }
         }
         else if (data.cmd === 'next') player.nextVideo();
         else if (data.cmd === 'list') switchList(data.name);
