@@ -24,6 +24,32 @@
     // ?mute=1 starta utan ljud. Skriven för TV:ns Chromium 79 (ES5).
     (function () {
       var params = new URLSearchParams(location.search);
+      var valid = function (id) { return /^[\w-]{11}$/.test(id); };
+      // ?read=PL…: only read which videos a YouTube playlist has and tell the
+      // page that framed this one (see readPlaylist). Nothing is played.
+      if (params.get('read')) {
+        var wanted = params.get('read');
+        var answer = function (found) { if (parent !== window) parent.postMessage({ from: 'musikpaus-reader', list: wanted, ids: found }, location.origin); };
+        window.onYouTubeIframeAPIReady = function () {
+          var reader = new YT.Player('player', {
+            width: 320, height: 180,
+            playerVars: { listType: 'playlist', list: wanted, autoplay: 0, controls: 0, mute: 1, origin: location.origin },
+            events: {
+              onReady: function () {
+                var poll = setInterval(function () {
+                  var now = [];
+                  try { now = (reader.getPlaylist() || []).filter(valid); } catch (e) {}
+                  if (now.length) { clearInterval(poll); answer(now); }
+                }, 250);
+              }
+            }
+          });
+        };
+        var script = document.createElement('script');
+        script.src = 'https://www.youtube.com/iframe_api';
+        document.head.appendChild(script);
+        return;
+      }
       // Två listor: fest (röd knapp i appen) och lugn (grön knapp). Väljs med
       // ?lista=lugn eller kommandot list. Spelas i blandad ordning, se nextOrder.
       //
@@ -129,14 +155,13 @@
       ];
       var LISTS = { fest: FEST, lugn: LUGN };
       // Listor som följer en YouTube-spellista: låtar som läggs till där kommer
-      // med av sig själva. En liten egen spelare läser bara av spellistans
+      // med av sig själva. En kopia av sidan i en egen ram läser bara av spellistans
       // videor (readPlaylist); den riktiga spelaren får alltid en färdigblandad
       // lista (nextOrder), så det är alltid blandat. Den senast lästa listan
       // sparas i webbläsaren och används direkt vid nästa laddning. Den
       // inbyggda listan med samma namn är reserv tills spellistan har lästs.
       var PLAYLISTS = { lugn: 'PLMNyjK6oaivo' }; // Stefans "Spellista reklam"
       var listName = LISTS[params.get('lista')] ? params.get('lista') : 'fest';
-      var valid = function (id) { return /^[\w-]{11}$/.test(id); };
       var known = {}, readNow = {}; // playlist id -> its videos / read since the page loaded
       function knownIds(playlistId) {
         if (!playlistId) return null;
@@ -215,49 +240,43 @@
       var W = Number(params.get('w')) || Math.max(1280, window.innerWidth || 0), H = Math.round(W * 9 / 16);
       var started = false; // has played since load or the last cued list
 
-      // Read the video ids of a YouTube playlist with a small player of its own,
-      // off screen: it cues the playlist, getPlaylist() lists the videos (YouTube
-      // gives at most 200), and it is removed again. The playing player is never
-      // given the playlist itself: handing it an order right after a playlist
-      // was not reliable on the TV (2026-11-27: it played in the playlist's own
-      // order, or the first song never started). Calls done(ids), or done(null)
-      // after 12 s without an answer.
+      // Read the video ids of a YouTube playlist: a copy of this page in a frame
+      // of its own, off screen (?read=PL…), cues the playlist in its own player,
+      // lists the videos with getPlaylist() (YouTube gives at most 200) and
+      // answers with a message. The frame is then removed. The playing player
+      // never gets the playlist itself, and the reading is kept away from it:
+      // on the TV (2026-11-27) an order handed over right after a playlist was
+      // played in the playlist's own order or never started, and a second
+      // player made in the same page at the moment of a list change made the
+      // TV drop the change. Calls done(ids), or done(null) after 15 s.
       var reading = {};
       function readPlaylist(playlistId, done) {
         if (reading[playlistId]) return;
         reading[playlistId] = true;
-        var box = document.createElement('div'), spot = document.createElement('div');
-        box.style.cssText = 'position:absolute;left:-4000px;top:0;width:320px;height:180px;overflow:hidden';
-        box.appendChild(spot); document.body.appendChild(box);
-        var reader = null, poll = null, limit = null;
+        var frame = document.createElement('iframe'), limit = null;
         var finish = function (found) {
           if (!reading[playlistId]) return;
           reading[playlistId] = false;
-          clearInterval(poll); clearTimeout(limit);
-          try { reader.destroy(); } catch (e) {}
-          if (box.parentNode) box.parentNode.removeChild(box);
+          clearTimeout(limit);
+          window.removeEventListener('message', hear);
+          if (frame.parentNode) frame.parentNode.removeChild(frame);
           if (found) {
             known[playlistId] = found; readNow[playlistId] = true;
             try { localStorage.setItem('musikpaus-spellista-' + playlistId, JSON.stringify({ ids: found, at: Date.now() })); } catch (e) {}
           }
           if (done) done(found);
         };
-        limit = setTimeout(function () { finish(null); }, 12000);
-        try {
-          reader = new YT.Player(spot, {
-            width: 320, height: 180,
-            playerVars: { listType: 'playlist', list: playlistId, autoplay: 0, controls: 0, mute: 1, origin: location.origin },
-            events: {
-              onReady: function () {
-                poll = setInterval(function () {
-                  var now = [];
-                  try { now = (reader.getPlaylist() || []).filter(valid); } catch (e) {}
-                  if (now.length) finish(now);
-                }, 250);
-              }
-            }
-          });
-        } catch (e) { finish(null); }
+        var hear = function (event) {
+          var data = event.data;
+          if (event.source !== frame.contentWindow || !data || data.from !== 'musikpaus-reader' || data.list !== playlistId) return;
+          var found = (data.ids || []).filter(valid);
+          finish(found.length ? found : null);
+        };
+        window.addEventListener('message', hear);
+        limit = setTimeout(function () { finish(null); }, 15000);
+        frame.style.cssText = 'position:absolute;left:-4000px;top:0;width:320px;height:180px;border:0';
+        frame.src = location.pathname + '?read=' + encodeURIComponent(playlistId);
+        document.body.appendChild(frame);
       }
       // After a playlist has been read: if its videos differ from the ones in
       // use and the music has not started, queue a new order with them.
@@ -273,7 +292,7 @@
         if (play) player.loadPlaylist(order); else player.cuePlaylist(order);
         try { player.setLoop(true); } catch (e) {}
       }
-      var failures = 0, playTimer = null;
+      var failures = 0, playTimer = null, readTimer = null;
 
       // Byt lista: spelar direkt om musiken redan spelar, annars köas den.
       function switchList(name) {
@@ -285,8 +304,12 @@
         useOrder(started || asked);
         if (asked) ensurePlaying(10);
         send({ type: 'list', name: name });
+        // Read the playlist for new songs, but not while the player takes the change.
         var playlistId = PLAYLISTS[name];
-        if (playlistId && !readNow[playlistId]) readPlaylist(playlistId, function (found) { refreshed(name, found); });
+        clearTimeout(readTimer);
+        if (playlistId && !readNow[playlistId]) readTimer = setTimeout(function () {
+          readPlaylist(playlistId, function (found) { refreshed(name, found); });
+        }, 5000);
       }
 
       function send(message) {
@@ -318,7 +341,7 @@
               else if (prime) { priming = true; event.target.mute(); event.target.playVideo(); }
               send({ type: 'ready', waiting: wait, priming: priming });
               // The saved copy of the playlist was used: read it again for new songs.
-              if (remote && !readNow[remote]) setTimeout(function () {
+              if (remote && !readNow[remote]) readTimer = setTimeout(function () {
                 readPlaylist(remote, function (found) { if ((list || PLAYLISTS[listName]) === remote) refreshed(listName, found); });
               }, 1000);
             },
