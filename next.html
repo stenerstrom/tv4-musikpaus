@@ -227,7 +227,7 @@
         try { player.setLoop(true); } catch (e) {}
       }
       // Tell the app that the player can take 'play'.
-      var announced = false, wantPlay = false;
+      var announced = false, wantPlay = false, failures = 0;
       function announce() {
         announced = true;
         if (wait && prime && !wantPlay) { priming = true; player.mute(); player.playVideo(); }
@@ -300,12 +300,17 @@
                 return;
               }
               if (event.data === 1 || event.data === 3) noCaptions();
-              if (event.data === 1) started = true;
+              if (event.data === 1) { started = true; failures = 0; }
               if (event.data === 1 && video.id) markPlayed(video.id);
               send({ type: 'state', state: event.data, id: video.id, title: video.title });
             },
-            // 101/150: ägaren tillåter inte inbäddning. Hoppa till nästa.
-            onError: function (event) { if (fetching) return; send({ type: 'error', code: event.data, id: current().id }); player.nextVideo(); }
+            // 101/150: ägaren tillåter inte inbäddning. Hoppa till nästa, men ge upp
+            // efter åtta fel i rad: då är det inte låtarna det är fel på.
+            onError: function (event) {
+              if (fetching) return;
+              send({ type: 'error', code: event.data, id: current().id });
+              if (++failures <= 8) player.nextVideo();
+            }
         };
         player = new YT.Player('player', options);
       };
