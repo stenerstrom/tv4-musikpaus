@@ -274,9 +274,10 @@
         // `playlist` must not be empty: a single video loops by listing itself
         // (an empty value gave error 150 for every video on the TV).
         else { vars.playlist = order.length > 1 ? order.slice(1).join(',') : order[0]; vars.loop = 1; }
-        player = new YT.Player('player', {
-          width: W, height: H, videoId: remote ? undefined : order[0], playerVars: vars,
-          events: {
+        var options = { width: W, height: H, playerVars: vars };
+        // No videoId key at all for a playlist: an undefined one gives "Invalid video id".
+        if (!remote) options.videoId = order[0];
+        options.events = {
             onReady: function (event) {
               noCaptions();
               if (!remote) { if (!wait) event.target.playVideo(); announce(); return; }
@@ -305,8 +306,8 @@
             },
             // 101/150: ägaren tillåter inte inbäddning. Hoppa till nästa.
             onError: function (event) { if (fetching) return; send({ type: 'error', code: event.data, id: current().id }); player.nextVideo(); }
-          }
-        });
+        };
+        player = new YT.Player('player', options);
       };
 
       // Fade the volume to `to` (0–100) over `ms` milliseconds.
