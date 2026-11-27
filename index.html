@@ -7,9 +7,8 @@
   <title>Musikpaus</title>
   <style>
     html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
-    /* The player is 1280x720 and scaled to the screen: YouTube picks quality
-       from the player's size, and 1080p/4K used too much memory on the TV. */
-    #player { position: absolute; top: 0; left: 0; width: 1280px; height: 720px; transform-origin: 0 0; }
+    /* The player's size is set in the script (W x H) and scaled to the screen. */
+    #player { position: absolute; top: 0; left: 0; transform-origin: 0 0; }
   </style>
 </head>
 <body>
@@ -20,8 +19,8 @@
     // styr den med postMessage. YouTube kräver att spelaren bäddas in från en
     // riktig webbadress, därför ligger sidan här och inte i appen.
     //
-    // Kommandon från appen: unmute, mute, fade (volym, ms), pause, play, next, list (name).
-    // Parametrar: ?lista=fest|lugn, ?v=id1,id2 egna videor, ?list=PL… en YouTube-spellista, ?wait=1 vänta på play,
+    // Kommandon från appen: unmute, mute, fade (volym, ms), pause, play, next, list (name), info.
+    // Parametrar: ?lista=fest|lugn, ?v=id1,id2 egna videor, ?list=PL… en YouTube-spellista (blandas), ?wait=1 vänta på play, ?w=1280 spelarens bredd,
     // ?mute=1 starta utan ljud. Skriven för TV:ns Chromium 79 (ES5).
     (function () {
       var params = new URLSearchParams(location.search);
@@ -129,11 +128,19 @@
         'xMV6l2y67rk'  // The xx – Intro (albumljud)
       ];
       var LISTS = { fest: FEST, lugn: LUGN };
+      // Listor som läses från en YouTube-spellista varje gång sidan laddas, så
+      // låtar som läggs till där kommer med av sig själva. Sidan hämtar bara
+      // videornas id och blandar dem själv (nextOrder), så det är alltid blandat.
+      // Den inbyggda listan med samma namn är reserv om spellistan inte går att läsa.
+      var PLAYLISTS = { lugn: 'PLMNyjK6oaivo' }; // Stefans "Spellista reklam"
       var listName = LISTS[params.get('lista')] ? params.get('lista') : 'fest';
-      var ids = (params.get('v') || '').split(',').filter(function (id) { return /^[\w-]{11}$/.test(id); });
+      var valid = function (id) { return /^[\w-]{11}$/.test(id); };
+      var ids = (params.get('v') || '').split(',').filter(valid);
       var custom = ids.length > 0;
       if (!custom) ids = LISTS[listName];
       var list = params.get('list');
+      // The YouTube playlist to read the videos from, if any.
+      var remote = custom ? null : (list || PLAYLISTS[listName] || null);
       var muted = params.get('mute') === '1';
       // ?wait=1: load and cue the video without playing; the app sends 'play'
       // when the ad break starts, so the music starts at once.
@@ -148,7 +155,7 @@
       // så nästa reklampaus fortsätter med de som är kvar. De senast spelade
       // läggs sist när ett nytt varv börjar, så en låt inte kommer tillbaka direkt.
       // Festlistan behåller sin gamla nyckel, så dess varv fortsätter.
-      function storageKey() { return listName === 'fest' ? 'musikpaus-spelade' : 'musikpaus-spelade-' + listName; }
+      function storageKey() { return list ? 'musikpaus-spelade-' + list : listName === 'fest' ? 'musikpaus-spelade' : 'musikpaus-spelade-' + listName; }
       var RECENT = 6;
       function shuffle(list, random) {
         var copy = list.slice();
@@ -183,16 +190,66 @@
       }
       var order = nextOrder(ids, readSaved(), Math.random);
       var player = null;
+      // Högsta kvalitet: YouTube väljer kvalitet efter spelarens storlek (API:ets
+      // egen kvalitetsinställning gör inget längre). Spelaren är därför lika stor
+      // som fönstret. TV:ns fönster är 1920×1080 med två skärmpunkter per punkt,
+      // vilket ger upp till 2160p när videon har det. Fram till 2026-11-27 var
+      // spelaren 1280×720, eftersom 1080p och 4K fick TV:n att starta om appen när
+      // TV4:s spelare låg kvar under musiken; ?w=1280 ger den storleken igen.
+      var W = Number(params.get('w')) || 1280, H = Math.round(W * 9 / 16);
       var started = false; // has played since load or the last cued list
+
+      // Read the video ids of a YouTube playlist through the player: once the
+      // playlist is cued, getPlaylist() lists them (YouTube gives at most 200).
+      // `before` is what getPlaylist() answered before the playlist was asked
+      // for, so the previous list is not mistaken for the new one. Calls
+      // done(ids), or done(null) after 8 s without an answer.
+      var fetched = {}, fetchTimer = null, fetching = false;
+      function playlistNow() {
+        var now = null;
+        try { now = player.getPlaylist(); } catch (e) {}
+        return (now || []).filter(valid);
+      }
+      function stopFetch() { clearInterval(fetchTimer); fetchTimer = null; fetching = false; }
+      function fetchPlaylist(playlistId, before, done) {
+        var tries = 0;
+        stopFetch(); fetching = true;
+        fetchTimer = setInterval(function () {
+          var found = playlistNow();
+          if (found.length && found.join(',') !== before) { stopFetch(); fetched[playlistId] = found; done(found); }
+          else if (++tries >= 32) { stopFetch(); done(null); }
+        }, 250);
+      }
+      // Shuffle the current ids and hand them to the player: play at once, or queue.
+      function useOrder(play) {
+        order = nextOrder(ids, readSaved(), Math.random);
+        if (play) player.loadPlaylist(order); else player.cuePlaylist(order);
+        try { player.setLoop(true); } catch (e) {}
+      }
+      // Tell the app that the player can take 'play'.
+      var announced = false, wantPlay = false, failures = 0;
+      function announce() {
+        announced = true;
+        if (wait && prime && !wantPlay) { priming = true; player.mute(); player.playVideo(); }
+        send({ type: 'ready', waiting: wait, priming: priming });
+      }
 
       // Byt lista: spelar direkt om musiken redan spelar, annars köas den.
       function switchList(name) {
         if (!LISTS[name] || custom || list || !player || !player.cuePlaylist) return;
+        stopFetch();
         listName = name; ids = LISTS[name];
-        order = nextOrder(ids, readSaved(), Math.random);
-        if (started) player.loadPlaylist(order); else player.cuePlaylist(order);
-        try { player.setLoop(true); } catch (e) {}
         send({ type: 'list', name: name });
+        var apply = function (found) {
+          if (found) ids = found;
+          useOrder(started || wantPlay);
+          if (!announced) announce();
+        };
+        var playlistId = PLAYLISTS[name];
+        if (!playlistId || fetched[playlistId]) { apply(playlistId ? fetched[playlistId] : null); return; }
+        var before = playlistNow().join(',');
+        player.cuePlaylist({ listType: 'playlist', list: playlistId });
+        fetchPlaylist(playlistId, before, apply);
       }
 
       function send(message) {
@@ -211,21 +268,27 @@
       }
 
       window.onYouTubeIframeAPIReady = function () {
-        var vars = { autoplay: wait ? 0 : 1, controls: 0, rel: 0, playsinline: 1, iv_load_policy: 3, cc_load_policy: 0, mute: muted ? 1 : 0, origin: location.origin };
-        if (list) { vars.listType = 'playlist'; vars.list = list; }
+        var vars = { autoplay: wait || remote ? 0 : 1, controls: 0, rel: 0, playsinline: 1, iv_load_policy: 3, cc_load_policy: 0, mute: muted ? 1 : 0, origin: location.origin };
+        // A YouTube playlist is only cued here, to read its videos (see onReady).
+        if (remote) { vars.listType = 'playlist'; vars.list = remote; }
         // `playlist` must not be empty: a single video loops by listing itself
         // (an empty value gave error 150 for every video on the TV).
         else { vars.playlist = order.length > 1 ? order.slice(1).join(',') : order[0]; vars.loop = 1; }
-        player = new YT.Player('player', {
-          width: 1280, height: 720, videoId: list ? undefined : order[0], playerVars: vars,
-          events: {
+        var options = { width: W, height: H, playerVars: vars };
+        // No videoId key at all for a playlist: an undefined one gives "Invalid video id".
+        if (!remote) options.videoId = order[0];
+        options.events = {
             onReady: function (event) {
               noCaptions();
-              if (!wait) event.target.playVideo();
-              else if (prime) { priming = true; event.target.mute(); event.target.playVideo(); }
-              send({ type: 'ready', waiting: wait, priming: priming });
+              if (!remote) { if (!wait) event.target.playVideo(); announce(); return; }
+              fetchPlaylist(remote, '', function (found) {
+                if (found) ids = found; // otherwise the built-in list
+                useOrder(!wait || wantPlay);
+                announce();
+              });
             },
             onStateChange: function (event) {
+              if (fetching) return; // the YouTube playlist is only being read
               var video = current();
               if (priming) {
                 // Not the real start: stop at the beginning and keep buffering.
@@ -237,14 +300,19 @@
                 return;
               }
               if (event.data === 1 || event.data === 3) noCaptions();
-              if (event.data === 1) started = true;
+              if (event.data === 1) { started = true; failures = 0; }
               if (event.data === 1 && video.id) markPlayed(video.id);
               send({ type: 'state', state: event.data, id: video.id, title: video.title });
             },
-            // 101/150: ägaren tillåter inte inbäddning. Hoppa till nästa.
-            onError: function (event) { send({ type: 'error', code: event.data, id: current().id }); player.nextVideo(); }
-          }
-        });
+            // 101/150: ägaren tillåter inte inbäddning. Hoppa till nästa, men ge upp
+            // efter åtta fel i rad: då är det inte låtarna det är fel på.
+            onError: function (event) {
+              if (fetching) return;
+              send({ type: 'error', code: event.data, id: current().id });
+              if (++failures <= 8) player.nextVideo();
+            }
+        };
+        player = new YT.Player('player', options);
       };
 
       // Fade the volume to `to` (0–100) over `ms` milliseconds.
@@ -266,14 +334,26 @@
         else if (data.cmd === 'unmute') { player.unMute(); player.setVolume(data.volume || 100); }
         else if (data.cmd === 'mute') player.mute();
         else if (data.cmd === 'pause') player.pauseVideo();
-        else if (data.cmd === 'play') { if (!muted) { player.unMute(); player.setVolume(data.volume || 100); } player.playVideo(); }
+        else if (data.cmd === 'play') {
+          if (!muted) { player.unMute(); player.setVolume(data.volume || 100); }
+          // Still reading the playlist: start as soon as the videos are known.
+          if (fetching) wantPlay = true; else player.playVideo();
+        }
         else if (data.cmd === 'next') player.nextVideo();
         else if (data.cmd === 'list') switchList(data.name);
+        // For troubleshooting: what is loaded and in which quality it plays.
+        else if (data.cmd === 'info') {
+          var quality = '', levels = [];
+          try { quality = player.getPlaybackQuality(); levels = player.getAvailableQualityLevels(); } catch (e) {}
+          send({ type: 'info', name: listName, count: ids.length, fromPlaylist: !!(remote && fetched[remote]) || !!fetched[PLAYLISTS[listName]], quality: quality, levels: levels, size: W + 'x' + H, id: current().id });
+        }
       });
 
       function fit() {
         var element = document.getElementById('player');
-        if (element) element.style.transform = 'scale(' + Math.min(window.innerWidth / 1280, window.innerHeight / 720) + ')';
+        if (!element) return;
+        element.style.width = W + 'px'; element.style.height = H + 'px';
+        element.style.transform = 'scale(' + Math.min(window.innerWidth / W, window.innerHeight / H) + ')';
       }
       window.addEventListener('resize', fit);
       setInterval(fit, 1000); // the API replaces #player with an iframe
